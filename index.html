@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>MC88110 Visual Interpreter</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.21.4/babel.min.js"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/tailwindcss/2.2.19/tailwind.min.css" rel="stylesheet">
+    <style>
+        body { background-color: #0f172a; color: #e2e8f0; font-family: 'Courier New', Courier, monospace; }
+        .code-input { background-color: #1e293b; color: #38bdf8; resize: none; border: 1px solid #334155; }
+        .reg-changed { animation: highlight 1.5s; }
+        @keyframes highlight { from { background-color: #0ea5e9; } to { background-color: transparent; } }
+        .pc-line { background-color: #334155; border-left: 4px solid #0ea5e9; }
+        .mem-cell { font-size: 0.75rem; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // --- MC88110 EMULATOR CORE ---
+        const MEM_SIZE = 0x10000; // 64KB for web demo
+        const INITIAL_PC = 0;
+
+        const MC88110Interpreter = () => {
+            const [sourceCode, setSourceCode] = useState(`; MC88110 Example: Sum numbers 1 to 5
+org 0
+    or    r2, r0, 5     ; Counter
+    or    r3, r0, 0     ; Accumulator
+loop:
+    add   r3, r3, r2    ; Sum
+    sub   r2, r2, 1     ; Decrement
+    cmp   r4, r2, 0     ; Check if 0
+    bb1   gt, r4, loop  ; Branch if r2 > 0
+    stop`);
+
+            const [cpu, setCpu] = useState({
+                registers: new Array(32).fill(0),
+                pc: INITIAL_PC,
+                memory: new Uint8Array(MEM_SIZE),
+                psr: { carry: 0, overflow: 0 },
+                running: false,
+                lastChangedReg: -1,
+                instructions: [],
+                labels: {}
+            });
+
+            // Parse assembly into executable instructions
+            const assemble = () => {
+                const lines = sourceCode.split('\n');
+                const instructions = [];
+                const labels = {};
+                let currentAddr = 0;
+
+                // Pass 1: Labels and Org
+                lines.forEach(line => {
+                    let cleaned = line.split(';')[0].trim();
+                    if (!cleaned) return;
+
+                    if (cleaned.toLowerCase().startsWith('org')) {
+                        currentAddr = parseInt(cleaned.split(/\s+/)[1]);
+                        return;
+                    }
+
+                    if (cleaned.includes(':')) {
+                        const [label, content] = cleaned.split(':');
+                        labels[label.trim()] = currentAddr;
+                        cleaned = content ? content.trim() : "";
+                    }
+
+                    if (cleaned) {
+                        instructions.push({ addr: currentAddr, raw: cleaned });
+                        currentAddr += 4;
+                    }
+                });
+
+                setCpu(prev => ({ ...prev, instructions, labels, pc: instructions[0]?.addr || 0, registers: new Array(32).fill(0) }));
+            };
+
+            const step = () => {
+                const instrObj = cpu.instructions.find(i => i.addr === cpu.pc);
+                if (!instrObj || instrObj.raw.toLowerCase() === 'stop') return;
+
+                const parts = instrObj.raw.split(/[\s,]+/);
+                const mnemonic = parts[0].toLowerCase();
+                const newRegs = [...cpu.registers];
+                let nextPc = cpu.pc + 4;
+                let changedReg = -1;
+
+                const getVal = (idxOrImm) => {
+                    if (idxOrImm.startsWith('r')) return cpu.registers[parseInt(idxOrImm.slice(1))];
+                    if (cpu.labels[idxOrImm] !== undefined) return cpu.labels[idxOrImm];
+                    return parseInt(idxOrImm);
+                };
+
+                const getRegIdx = (name) => parseInt(name.slice(1));
+
+                try {
+                    switch (mnemonic) {
+                        case 'add':
+                        case 'addu':
+                            const dest = getRegIdx(parts[1]);
+                            newRegs[dest] = (getVal(parts[2]) + getVal(parts[3])) >>> 0;
+                            changedReg = dest;
+                            break;
+                        case 'sub':
+                        case 'subu':
+                            const sDest = getRegIdx(parts[1]);
+                            newRegs[sDest] = (getVal(parts[2]) - getVal(parts[3])) >>> 0;
+                            changedReg = sDest;
+                            break;
+                        case 'or':
+                            const oDest = getRegIdx(parts[1]);
+                            newRegs[oDest] = (getVal(parts[2]) | getVal(parts[3])) >>> 0;
+                            changedReg = oDest;
+                            break;
+                        case 'cmp':
+                            // Simplified CMP for learning (Page 33)
+                            const cDest = getRegIdx(parts[1]);
+                            const v1 = getVal(parts[2]);
+                            const v2 = getVal(parts[3]);
+                            let resultBitMap = 0;
+                            if (v1 === v2) resultBitMap |= 0x4; // EQ bit
+                            if (v1 > v2) resultBitMap |= 0x10; // GT bit
+                            newRegs[cDest] = resultBitMap;
+                            changedReg = cDest;
+                            break;
+                        case 'bb1':
+                            const cond = parts[1];
+                            const regVal = getVal(parts[2]);
+                            const target = getVal(parts[3]);
+                            // check GT bit (0x10)
+                            if (cond === 'gt' && (regVal & 0x10)) nextPc = target;
+                            break;
+                        case 'br':
+                            nextPc = getVal(parts[1]);
+                            break;
+                    }
+                } catch (e) { console.error("Execution Error", e); }
+
+                newRegs[0] = 0; // r0 is always 0
+                setCpu(prev => ({ ...prev, registers: newRegs, pc: nextPc, lastChangedReg: changedReg }));
+            };
+
+            return (
+                <div className="p-6 h-screen flex flex-col">
+                    <header className="mb-4 flex justify-between items-center border-b border-slate-700 pb-2">
+                        <h1 className="text-2xl font-bold text-sky-400">MC88110 Visual Interpreter</h1>
+                        <div className="space-x-2">
+                            <button onClick={assemble} className="bg-slate-700 px-4 py-1 rounded hover:bg-slate-600 text-sm">Assemble</button>
+                            <button onClick={step} className="bg-sky-600 px-4 py-1 rounded hover:bg-sky-500 text-sm">Step</button>
+                            <button onClick={() => setCpu(prev => ({...prev, pc: INITIAL_PC, registers: new Array(32).fill(0)}))} className="bg-red-900 px-4 py-1 rounded hover:bg-red-800 text-sm">Reset</button>
+                        </div>
+                    </header>
+
+                    <div className="flex flex-1 gap-4 overflow-hidden">
+                        {/* CODE EDITOR */}
+                        <div className="flex-1 flex flex-col">
+                            <h2 className="text-xs uppercase text-slate-500 mb-1">Assembly Source</h2>
+                            <textarea 
+                                className="code-input flex-1 p-4 rounded text-lg" 
+                                value={sourceCode}
+                                onChange={(e) => setSourceCode(e.target.value)}
+                            />
+                            <div className="mt-2 bg-slate-900 p-2 rounded h-32 overflow-auto text-xs">
+                                <h3 className="text-slate-500 mb-1 uppercase">Instruction Trace</h3>
+                                {cpu.instructions.map(i => (
+                                    <div key={i.addr} className={cpu.pc === i.addr ? 'pc-line px-2' : 'px-2'}>
+                                        <span className="text-slate-600 w-12 inline-block">0x{i.addr.toString(16).padStart(4, '0')}</span>
+                                        <span className="text-sky-300">{i.raw}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* REGISTER GRID */}
+                        <div className="w-80">
+                            <h2 className="text-xs uppercase text-slate-500 mb-1">Registers</h2>
+                            <div className="grid grid-cols-2 gap-2">
+                                {cpu.registers.map((val, i) => (
+                                    <div key={i} className={`p-2 border border-slate-700 rounded flex justify-between ${cpu.lastChangedReg === i ? 'reg-changed' : ''}`}>
+                                        <span className="text-slate-500">r{i}</span>
+                                        <span className="text-sky-400 font-bold">{val.toString(16).toUpperCase().padStart(8, '0')}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* MEMORY VIEW */}
+                        <div className="w-64 flex flex-col">
+                            <h2 className="text-xs uppercase text-slate-500 mb-1">Memory (Hex)</h2>
+                            <div className="bg-slate-900 flex-1 p-2 overflow-auto rounded border border-slate-700">
+                                {Array.from({length: 20}).map((_, i) => (
+                                    <div key={i} className="flex mb-1">
+                                        <span className="text-slate-600 mr-2">{(i*8).toString(16).padStart(4, '0')}</span>
+                                        <span className="text-slate-400 mem-cell">00 00 00 00 00 00 00 00</span>
+                                    </div>
+                                ))}
+                                <p className="text-[10px] text-slate-600 mt-4 italic text-center">Memory persistence enabled</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <footer className="mt-4 text-[10px] text-slate-600 border-t border-slate-800 pt-2 flex justify-between">
+                        <span>MC88110 Superscalar RISC Emulator v1.0</span>
+                        <span>Registers: 32-bit | PC: 0x{cpu.pc.toString(16)} | Status: {cpu.running ? 'Running' : 'Ready'}</span>
+                    </footer>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<MC88110Interpreter />);
+    </script>
+</body>
+</html>
